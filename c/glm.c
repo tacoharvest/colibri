@@ -485,6 +485,9 @@ static void matmul_qt(float *y, const float *x, QT *w, int S){
         w->cuda_failed=1;
         fprintf(stderr,"[CUDA] tensor [%d,%d] on device %d disabled after an error; falling back to CPU\n",
             w->O,w->I,w->cuda_device);
+        /* Guard: if this tensor's RAM shadow was freed (COLI_FREE_RAM_AFTER_GPU),
+         * the CPU fallback would deref NULL and segfault. Abort with a clear message. */
+        if(!weights){ fprintf(stderr,"[CUDA] fatal: RAM shadow was freed for this tensor; cannot fall back to CPU. Reduce PIN_GB or disable COLI_FREE_RAM_AFTER_GPU.\n"); exit(1); }
     }
 #endif
     if(w->fmt==0){ matmul(y,x,w->qf,S,w->I,w->O); return; }
@@ -2421,41 +2424,100 @@ static void pin_load(Model *m, const char *statspath, double gb){
     for(int a=0;a<n;a++){ int best=a;                       /* selection sort parziale, poi taglio */
         for(int b=a+1;b<n;b++) if(r[b].c>r[best].c) best=b;
         Rec t=r[a]; r[a]=r[best]; r[best]=t;
-        if(a>4095) break;                                    /* bastano i top ~4k */
+        if(a>65535) break;                                    /* bastano i top ~4k */
     }
     int64_t eb=expert_bytes_probe(m,m->ebits);
-    int npin=(int)(gb*1e9/eb); if(npin>n) npin=n; if(npin>4096) npin=4096;
+    int npin=(int)(gb*1e9/eb); if(npin>n) npin=n; if(npin>65536) npin=65536;
     if(npin<1){ free(r); return; }
     int *cnt_l=calloc(c->n_layers+1,sizeof(int));   /* +1: riga MTP */
     for(int a=0;a<npin;a++) cnt_l[r[a].l]++;
     for(int i=0;i<=c->n_layers;i++) if(cnt_l[i]) m->pin[i]=calloc(cnt_l[i],sizeof(ESlot));
     double t0=now_s();
-    #pragma omp parallel for schedule(dynamic,1)
-    for(int a=0;a<npin;a++){
-        int li=r[a].l, slot;
-        #pragma omp critical
-        slot=m->npin[li]++;
-        expert_load(m,li,r[a].e,&m->pin[li][slot]);
-    }
-    m->resident_bytes += (int64_t)npin*eb;
-    fprintf(stderr,"[PIN] hot store: %d experts in RAM (%.1f GB) loaded in %.0fs from %s\n",
-        npin, npin*eb/1e9, now_s()-t0, statspath);
+    /* CHUNKED PIN LOAD (COLI_FREE_RAM_AFTER_GPU=1 only): load a chunk of experts
+     * from disk, upload each to VRAM, free RAM shadow. Bounds peak RAM at
+     * CHUNK*eb (~1024*19MB=19GB) instead of PIN_GB. Without the env var, falls
+     * back to the original two-phase (all-load, then upload). */
+    int chunk_mode = getenv("COLI_FREE_RAM_AFTER_GPU") && atoi(getenv("COLI_FREE_RAM_AFTER_GPU"));
+    int CHUNK = chunk_mode ? 512 : npin;   /* 512 experts * 19 MB = ~10 GB peak RAM */
 #ifdef COLI_CUDA
+    /* Pre-compute CUDA staging bookkeeping so we can upload inside the chunk loop. */
+    double remaining[COLI_CUDA_MAX_DEVICES]={0}, placed_b[COLI_CUDA_MAX_DEVICES]={0};
+    int placed_n[COLI_CUDA_MAX_DEVICES]={0};
+    double budget=g_cuda_expert_gb*1e9, safe_total=0;
     if(g_cuda_enabled && g_cuda_expert_gb>0){
-        double remaining[COLI_CUDA_MAX_DEVICES]={0}, placed_b[COLI_CUDA_MAX_DEVICES]={0};
-        int placed_n[COLI_CUDA_MAX_DEVICES]={0};
-        double budget=g_cuda_expert_gb*1e9, safe_total=0;
         for(int i=0;i<g_cuda_ndev;i++){
             size_t free_b=0,total_b=0;
             if(coli_cuda_mem_info(g_cuda_devices[i],&free_b,&total_b)){
-                /* Dense tensors are assigned round-robin and upload lazily.
-                 * Reserve their projected footprint plus 2 GB per device. */
                 remaining[i]=(double)free_b-(double)g_cuda_dense_projected[i]-2e9;
                 if(remaining[i]<0) remaining[i]=0;
                 safe_total+=remaining[i];
             }
         }
         if(budget>safe_total) budget=safe_total;
+    }
+#endif
+    for(int chunk_start=0; chunk_start<npin; chunk_start+=CHUNK){
+        int chunk_end = chunk_start+CHUNK; if(chunk_end>npin) chunk_end=npin;
+        /* Parallel disk load for this chunk */
+        #pragma omp parallel for schedule(dynamic,1)
+        for(int a=chunk_start;a<chunk_end;a++){
+            int li=r[a].l, slot;
+            #pragma omp critical
+            slot=m->npin[li]++;
+            expert_load(m,li,r[a].e,&m->pin[li][slot]);
+        }
+#ifdef COLI_CUDA
+        /* Serial CUDA upload for this chunk (CUDA API not safe in OMP) */
+        if(chunk_mode && g_cuda_enabled && g_cuda_expert_gb>0){
+            for(int a=chunk_start;a<chunk_end && m->gpu_expert_bytes<budget;a++){
+                int li=r[a].l;
+                for(int z=0;z<m->npin[li];z++) if(m->pin[li][z].eid==r[a].e){
+                    ESlot *s=&m->pin[li][z];
+                    int64_t need=qt_bytes(&s->g)+qt_bytes(&s->u)+qt_bytes(&s->d);
+                    if(m->gpu_expert_bytes+need>budget) break;
+                    int tried[COLI_CUDA_MAX_DEVICES]={0}, placed=0;
+                    for(int attempt=0;attempt<g_cuda_ndev && !placed;attempt++){
+                        int best=-1;
+                        for(int i=0;i<g_cuda_ndev;i++) if(!tried[i] && remaining[i]>=need &&
+                            (best<0||placed_b[i]<placed_b[best])) best=i;
+                        if(best<0) break;
+                        tried[best]=1;
+                        s->g.cuda_device=s->u.cuda_device=s->d.cuda_device=g_cuda_devices[best];
+                        s->g.cuda_eligible=s->u.cuda_eligible=s->d.cuda_eligible=1;
+                        if(qt_cuda_upload(&s->g) && qt_cuda_upload(&s->u) && qt_cuda_upload(&s->d)){
+                            int64_t actual=(int64_t)coli_cuda_tensor_bytes(s->g.cuda)
+                                          +(int64_t)coli_cuda_tensor_bytes(s->u.cuda)
+                                          +(int64_t)coli_cuda_tensor_bytes(s->d.cuda);
+                            m->gpu_expert_count++; m->gpu_expert_bytes+=actual;
+                            remaining[best]-=actual; placed_b[best]+=actual; placed_n[best]++;
+                            placed=1;
+                            /* Free RAM shadow now — GPU owns the weights.
+                             * Also decrement resident_bytes so the LRU cap
+                             * planner doesn't see a phantom 160 GB "resident". */
+                            compat_aligned_free(s->slab); s->slab=NULL; s->slab_cap=0;
+                            free(s->fslab); s->fslab=NULL; s->fslab_cap=0;
+                            s->g.q4=s->u.q4=s->d.q4=NULL;
+                            s->g.q8=s->u.q8=s->d.q8=NULL;
+                            s->g.s=s->u.s=s->d.s=NULL;
+                            m->resident_bytes -= eb;   /* undo pin's RAM claim */
+                        } else {
+                            qt_cuda_reset(&s->g); qt_cuda_reset(&s->u); qt_cuda_reset(&s->d);
+                            s->g.cuda_eligible=s->u.cuda_eligible=s->d.cuda_eligible=0;
+                            remaining[best]=0;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+#endif
+    }
+    m->resident_bytes += (int64_t)npin*eb;
+    fprintf(stderr,"[PIN] hot store: %d experts loaded in %.0fs from %s (chunk_mode=%d)\n",
+        npin, now_s()-t0, statspath, chunk_mode);
+#ifdef COLI_CUDA
+    /* Original CUDA staging block (only runs when chunk_mode=0, else already done above) */
+    if(!chunk_mode && g_cuda_enabled && g_cuda_expert_gb>0){
         for(int a=0;a<npin && m->gpu_expert_bytes<budget;a++){
             int li=r[a].l;
             for(int z=0;z<m->npin[li];z++) if(m->pin[li][z].eid==r[a].e){
@@ -2478,6 +2540,22 @@ static void pin_load(Model *m, const char *statspath, double gb){
                         m->gpu_expert_count++; m->gpu_expert_bytes+=actual;
                         remaining[best]-=actual; placed_b[best]+=actual; placed_n[best]++;
                         placed=1;
+                        /* COLI_FREE_RAM_AFTER_GPU=1: drop the RAM shadow. The GPU tensor
+                         * owns the weights now; coli_cuda_tensor_upload short-circuits on
+                         * subsequent matmul calls (already-uploaded fast path), so the RAM
+                         * copy is never read again. This ~doubles feasible pin size on a
+                         * RAM-constrained box (91 GB physical here) while keeping VRAM as
+                         * the hot store. Not safe with REPIN>0 for this expert: repin
+                         * would try to reallocate the slab from disk. */
+                        if(getenv("COLI_FREE_RAM_AFTER_GPU") && atoi(getenv("COLI_FREE_RAM_AFTER_GPU"))){
+                            compat_aligned_free(s->slab); s->slab=NULL; s->slab_cap=0;
+                            free(s->fslab); s->fslab=NULL; s->fslab_cap=0;
+                            /* NULL the QT weight pointers so any accidental CPU fallback
+                             * segfaults cleanly instead of reading freed memory. */
+                            s->g.q4=s->u.q4=s->d.q4=NULL;
+                            s->g.q8=s->u.q8=s->d.q8=NULL;
+                            s->g.s=s->u.s=s->d.s=NULL;
+                        }
                     } else {
                         qt_cuda_reset(&s->g); qt_cuda_reset(&s->u); qt_cuda_reset(&s->d);
                         s->g.cuda_eligible=s->u.cuda_eligible=s->d.cuda_eligible=0;
@@ -2487,6 +2565,9 @@ static void pin_load(Model *m, const char *statspath, double gb){
                 break;
             }
         }
+    }
+    /* Summary (both paths) */
+    if(g_cuda_enabled && g_cuda_expert_gb>0){
         fprintf(stderr,"[CUDA] hot expert tier: %d/%d experts, VRAM %.2f GB (total budget %.1f GB)\n",
             m->gpu_expert_count,npin,m->gpu_expert_bytes/1e9,g_cuda_expert_gb);
         for(int i=0;i<g_cuda_ndev;i++) fprintf(stderr,"[CUDA]   device %d: %d experts, %.2f GB\n",
